@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -29,7 +30,7 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("family_tv_local", MODE_PRIVATE) }
     private val bg = Color.parseColor("#10151F")
     private var selected = "orange"
-    private var admin = false
+    private var activeDialog: AlertDialog? = null
     private val tiles = mutableMapOf<String, View>()
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
     private fun ids() = MenuModel.normalize(prefs.getString("services", MenuModel.defaults.joinToString(","))!!.split(','))
@@ -39,24 +40,45 @@ class MainActivity : Activity() {
     private fun label(s: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color); if (bold) setTypeface(typeface, Typeface.BOLD); includeFontPadding = false
     }
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); selected = MenuModel.initial(ids()); showHome() }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); selected = MenuModel.initial(ids()); showHome() }
-    override fun onBackPressed() { if (admin) showHome() else super.onBackPressed() }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        selected = savedInstanceState?.getString("selected_service") ?: MenuModel.initial(ids())
+        showHome()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("selected_service", selected)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        activeDialog?.dismiss()
+        showHome()
+    }
+
+    override fun onDestroy() {
+        activeDialog?.dismiss()
+        super.onDestroy()
+    }
+
     private fun showHome() {
-        admin = false; tiles.clear()
+        tiles.clear()
+        val visibleIds = ids()
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(bg); setPadding(dp(25), dp(12), dp(25), dp(10)) }
         root.addView(label("Family TV", 14f, Color.parseColor("#AEBACA")))
         root.addView(label("¿Qué quieres ver?", 28f, bold = true).apply { setPadding(0, dp(5), 0, dp(5)) })
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
-        val rows = MenuModel.rows(ids())
+        val rows = MenuModel.rows(visibleIds)
         rows.forEach { line ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
             grid.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
             line.forEach { id ->
                 val service = MenuModel.catalog.first { it.id == id }
-                val tile = tile(service, ids().size)
+                val tile = tile(service, visibleIds.size)
                 val lp = LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
                 row.addView(tile, lp); tiles[id] = tile
             }
@@ -70,7 +92,7 @@ class MainActivity : Activity() {
         foot.addView(settings); tiles["settings"] = settings
         foot.addView(label("Pulsa OK para entrar", 14f, Color.parseColor("#AEBACA")).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(foot); setContentView(root)
-        (tiles[selected] ?: tiles[MenuModel.initial(ids())])?.requestFocus()
+        (tiles[selected] ?: tiles[MenuModel.initial(visibleIds)])?.requestFocus()
     }
     private fun tile(s: Service, count: Int): View {
         val outer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; isFocusable = true; isClickable = true; setPadding(dp(5), dp(5), dp(5), dp(5)); contentDescription = s.title + ", " + s.subtitle }
@@ -91,9 +113,27 @@ class MainActivity : Activity() {
             "tdt" -> openTdt()
             else -> {
                 for (p in s.packages) { val intent = packageManager.getLeanbackLaunchIntentForPackage(p) ?: packageManager.getLaunchIntentForPackage(p); if (intent != null && launch(intent)) return }
-                message("No está disponible", "No encontramos ${s.title}. Pide ayuda para instalar la aplicación oficial.")
+                showInstallOptions(s)
             }
         }
+    }
+
+    private fun showInstallOptions(service: Service) {
+        val packageId = service.packages.first()
+        showDialog(
+            AlertDialog.Builder(this)
+                .setTitle("${service.title} no está disponible")
+                .setMessage("Puedes instalar la aplicación oficial desde Google Play en la televisión.")
+                .setNegativeButton("Volver", null)
+                .setPositiveButton("Abrir Google Play") { _, _ ->
+                    val storeLink = Uri.parse("https://play.google.com/store/apps/details")
+                        .buildUpon().appendQueryParameter("id", packageId).build()
+                    val storeIntent = Intent(Intent.ACTION_VIEW, storeLink).setPackage("com.android.vending")
+                    if (!launch(storeIntent)) {
+                        message("Instalar ${service.title}", "Abre Google Play en la televisión y busca ${service.title}.")
+                    }
+                },
+        )
     }
     private fun inputs(): List<TvInputInfo> = try { (getSystemService(TV_INPUT_SERVICE) as? TvInputManager)?.tvInputList.orEmpty().filter { it.type == TvInputInfo.TYPE_HDMI && it.isPassthroughInput } } catch (_: Exception) { emptyList() }
     private fun systemTvView(intent: Intent): Boolean {
@@ -115,60 +155,158 @@ class MainActivity : Activity() {
         message("Ver canales TDT", "Pulsa el botón de entradas de tu mando y elige TV o Antena.")
     }
     private fun launch(intent: Intent): Boolean = try { startActivity(intent); true } catch (_: Exception) { false }
-    private fun message(title: String, content: String) { AlertDialog.Builder(this).setTitle(title).setMessage(content).setPositiveButton("Volver", null).show() }
+    private fun showDialog(builder: AlertDialog.Builder) {
+        val dialog = builder.create()
+        activeDialog?.dismiss()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        dialog.show()
+    }
+
+    private fun message(title: String, content: String) {
+        showDialog(AlertDialog.Builder(this).setTitle(title).setMessage(content).setPositiveButton("Volver", null))
+    }
     private fun hash(pin: String, salt: ByteArray): ByteArray {
         val spec = PBEKeySpec(pin.toCharArray(), salt, 120000, 256)
         return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded } finally { spec.clearPassword() }
     }
-    private fun askPin(title: String, callback: (String) -> Unit) {
-        val e = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD; hint = "4–8 cifras"; setSingleLine(true) }
-        AlertDialog.Builder(this).setTitle(title).setView(e).setNegativeButton("Cancelar", null).setPositiveButton("Aceptar") { _, _ -> callback(e.text.toString()) }.show()
-        e.requestFocus()
+    private fun askPin(title: String, allowRecovery: Boolean = false, callback: (String) -> Unit) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "4–8 cifras"
+            setSingleLine(true)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(input)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Aceptar") { _, _ -> callback(input.text.toString()) }
+        if (allowRecovery) {
+            dialog.setNeutralButton("Olvidé el PIN") { _, _ ->
+                message(
+                    "Recuperar el acceso",
+                    "En los Ajustes de Android, abre Aplicaciones → Family TV → Borrar datos. " +
+                        "Esto restablece el PIN, los accesos y el HDMI guardado en Family TV.",
+                )
+            }
+        }
+        showDialog(dialog)
+        input.requestFocus()
     }
+
+    private fun pinAttempts(now: Long): PinAttempts {
+        val saved = PinAttempts(prefs.getInt("pin_failures", 0), prefs.getLong("pin_unlock_at", 0L))
+        val current = saved.withCurrentClock(now)
+        if (current != saved) savePinAttempts(current)
+        return current
+    }
+
+    private fun savePinAttempts(attempts: PinAttempts) {
+        prefs.edit()
+            .putInt("pin_failures", attempts.failures)
+            .putLong("pin_unlock_at", attempts.unlockAtMillis)
+            .apply()
+    }
+
+    private fun showPinLock(remainingMillis: Long) {
+        val seconds = (remainingMillis + 999L) / 1000L
+        message("Ajustes bloqueados temporalmente", "Espera $seconds s antes de volver a probar el PIN.")
+    }
+
     private fun authenticate(ok: () -> Unit) {
-        val saved = prefs.getString("pin_hash", null); val saltText = prefs.getString("pin_salt", null)
-        if(saved == null || saltText == null) {
-            askPin("Crea tu PIN de administrador") { p ->
-                if(!p.matches(Regex("[0-9]{4,8}"))) { message("PIN no válido", "Elige entre 4 y 8 cifras."); return@askPin }
-                askPin("Confirma tu PIN") { q ->
-                    if (p != q) { message("Los PIN no coinciden", "Vuelve a intentarlo."); return@askPin }
+        val saved = prefs.getString("pin_hash", null)
+        val saltText = prefs.getString("pin_salt", null)
+        val pinPattern = Regex("[0-9]{4,8}")
+        if (saved == null || saltText == null) {
+            askPin("Crea tu PIN de administrador") createPin@{ pin ->
+                if (!pin.matches(pinPattern)) {
+                    message("PIN no válido", "Elige entre 4 y 8 cifras.")
+                    return@createPin
+                }
+                askPin("Confirma tu PIN") confirmPin@{ confirmation ->
+                    if (pin != confirmation) {
+                        message("Los PIN no coinciden", "Vuelve a intentarlo.")
+                        return@confirmPin
+                    }
                     val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                    prefs.edit().putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP)).putString("pin_hash", Base64.encodeToString(hash(p,salt), Base64.NO_WRAP)).apply(); ok()
+                    prefs.edit()
+                        .putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+                        .putString("pin_hash", Base64.encodeToString(hash(pin, salt), Base64.NO_WRAP))
+                        .apply()
+                    savePinAttempts(PinAttempts())
+                    ok()
                 }
             }
-        } else askPin("PIN de administrador") { p ->
-            val valid = p.matches(Regex("[0-9]{4,8}")) && MessageDigest.isEqual(hash(p,Base64.decode(saltText,Base64.NO_WRAP)),Base64.decode(saved,Base64.NO_WRAP))
-            if(valid) ok() else message("PIN incorrecto", "Vuelve a intentarlo.")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val remainingMillis = pinAttempts(now).remainingLockMillis(now)
+        if (remainingMillis > 0) {
+            showPinLock(remainingMillis)
+            return
+        }
+
+        askPin("PIN de administrador", allowRecovery = true) { pin ->
+            val valid = pin.matches(pinPattern) && MessageDigest.isEqual(
+                hash(pin, Base64.decode(saltText, Base64.NO_WRAP)),
+                Base64.decode(saved, Base64.NO_WRAP),
+            )
+            if (valid) {
+                savePinAttempts(PinAttempts())
+                ok()
+            } else {
+                val now = System.currentTimeMillis()
+                val attempts = pinAttempts(now).registerFailure(now)
+                savePinAttempts(attempts)
+                val lockMillis = attempts.remainingLockMillis(now)
+                if (lockMillis > 0) {
+                    showPinLock(lockMillis)
+                } else {
+                    val remaining = PinAttempts.MAX_FAILURES - attempts.failures
+                    message("PIN incorrecto", "Intentos disponibles: $remaining.")
+                }
+            }
         }
     }
     private fun showAdmin() {
-        admin = true
         val options = arrayOf("Personalizar accesos", "Cambiar orden", "Configurar HDMI de Orange TV", "Ajustes de Android / recuperación", "Versión y ayuda")
-        AlertDialog.Builder(this).setTitle("Ajustes de Family TV").setItems(options) { _, i -> when(i) {
-            0 -> chooseServices(); 1 -> orderServices(); 2 -> chooseHdmi(); 3 -> { admin=false; if (!launch(Intent(Settings.ACTION_SETTINGS))) message("Ajustes", "Abre los ajustes con el mando original.") }; 4 -> message("Family TV 0.1.0-alpha", "Prueba local. No sustituir el launcher original hasta verificar recuperación, Home y HDMI.")
-        } }.setNegativeButton("Volver") { _, _ -> admin=false }.setOnCancelListener { admin=false }.show()
+        showDialog(AlertDialog.Builder(this).setTitle("Ajustes de Family TV").setItems(options) { _, i ->
+            when (i) {
+                0 -> chooseServices()
+                1 -> orderServices()
+                2 -> chooseHdmi()
+                3 -> if (!launch(Intent(Settings.ACTION_SETTINGS))) message("Ajustes", "Abre los ajustes con el mando original.")
+                4 -> message("Family TV ${BuildConfig.VERSION_NAME}", "Prueba local. Verifica recuperación, Home y HDMI antes de cambiar el inicio de la televisión.")
+            }
+        }.setNegativeButton("Volver", null))
     }
-    private fun saveServices(list: List<String>) { prefs.edit().putString("services", MenuModel.normalize(list).joinToString(",")).apply(); selected = MenuModel.initial(ids()); showHome() }
+    private fun saveServices(list: List<String>) {
+        prefs.edit().putString("services", MenuModel.normalize(list).joinToString(",")).apply()
+        showHome()
+    }
     private fun chooseServices() {
         val chosen = ids().toMutableList(); val catalog = MenuModel.catalog
-        val dialog = AlertDialog.Builder(this).setTitle("Accesos visibles (1–6)").setMultiChoiceItems(catalog.map{it.title}.toTypedArray(),catalog.map{it.id in chosen}.toBooleanArray()) { d, i, checked ->
+        showDialog(AlertDialog.Builder(this).setTitle("Accesos visibles (1–6)").setMultiChoiceItems(catalog.map{it.title}.toTypedArray(),catalog.map{it.id in chosen}.toBooleanArray()) { d, i, checked ->
             val id = catalog[i].id; val list = (d as AlertDialog).listView
             if(checked && chosen.size >= MenuModel.MAX) list.setItemChecked(i,false)
             else if(!checked && chosen.size == 1) list.setItemChecked(i,true)
             else if(checked) chosen.add(id) else chosen.remove(id)
-        }.setPositiveButton("Guardar") { _, _ -> saveServices(chosen) }.setNegativeButton("Cancelar",null).create(); dialog.show()
+        }.setPositiveButton("Guardar") { _, _ -> saveServices(chosen) }.setNegativeButton("Cancelar",null))
     }
     private fun orderServices() {
         val current = ids().toMutableList()
-        AlertDialog.Builder(this).setTitle("Cambiar orden").setItems(current.map { id -> MenuModel.catalog.first { it.id==id }.title }.toTypedArray()) { _, pos ->
+        showDialog(AlertDialog.Builder(this).setTitle("Cambiar orden").setItems(current.map { id -> MenuModel.catalog.first { it.id==id }.title }.toTypedArray()) { _, pos ->
             val actions = arrayOf("Mover antes", "Mover después")
-            AlertDialog.Builder(this).setTitle("Mover acceso").setItems(actions) { _, dir ->
+            showDialog(AlertDialog.Builder(this).setTitle("Mover acceso").setItems(actions) { _, dir ->
                 val next = (pos + if(dir==0) -1 else 1).coerceIn(0,current.lastIndex); val item=current.removeAt(pos); current.add(next,item); saveServices(current)
-            }.setNegativeButton("Cancelar",null).show()
-        }.setNegativeButton("Cancelar",null).show()
+            }.setNegativeButton("Cancelar",null))
+        }.setNegativeButton("Cancelar",null))
     }
     private fun chooseHdmi() {
         val entries=inputs(); if(entries.isEmpty()) { message("No encontramos entradas HDMI", "Usa el selector de entradas de la televisión. No se cambiará ninguna configuración del sistema."); return }
-        AlertDialog.Builder(this).setTitle("HDMI del descodificador").setItems(entries.map { it.loadLabel(this).toString() }.toTypedArray()) { _, i -> prefs.edit().putString("orange_input",entries[i].id).apply(); showHome() }.setNegativeButton("Cancelar",null).show()
+        showDialog(AlertDialog.Builder(this).setTitle("HDMI del descodificador").setItems(entries.map { it.loadLabel(this).toString() }.toTypedArray()) { _, i -> prefs.edit().putString("orange_input",entries[i].id).apply(); showHome() }.setNegativeButton("Cancelar",null))
     }
 }
